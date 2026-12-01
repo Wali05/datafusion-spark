@@ -129,6 +129,12 @@ impl SparkInputTypes {
     /// For example `round(expr[, scale])`, which Spark registers with several constructors.
     /// [`Self::coerce`] returns a type only for the arguments that were given, so the
     /// function supplies the default for an omitted one itself.
+    ///
+    /// Every count from `required.len()` to the total is accepted and listed in
+    /// `WRONG_NUM_ARGS`, and each position has one type whatever the count. A function
+    /// whose forms skip a count or change a position's type, such as
+    /// `make_timestamp_ntz` (2 or 6 arguments) or `try_make_timestamp` (1, 2, 3, 6 or 7),
+    /// needs its own `coerce_types`.
     #[allow(
         dead_code,
         reason = "for functions with optional arguments, such as round, as they move onto these rules (#353)"
