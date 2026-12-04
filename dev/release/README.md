@@ -97,15 +97,34 @@ Only committers can upload release candidates, and only PMC members can finalize
 
 You need:
 
-- A GPG key for signing, with the public key added to the
-  [DataFusion KEYS file](https://dist.apache.org/repos/dist/release/datafusion/KEYS). If it is not
-  there yet, follow the instructions at the top of that file and commit it with svn (PMC members can
-  commit to the release area, so ask one if you cannot).
+- A GPG key for signing, with the public key added to both DataFusion `KEYS` files:
+  - [dev KEYS](https://dist.apache.org/repos/dist/dev/datafusion/KEYS)
+  - [release KEYS](https://dist.apache.org/repos/dist/release/datafusion/KEYS)
+
+  See [Add your GPG key to the KEYS files](#add-your-gpg-key-to-the-keys-files) below.
 - `svn`, with your Apache credentials.
 - Java, for the Apache RAT license check.
 - Python 3 with `PyGitHub` (`pip3 install PyGitHub`), for the changelog.
 - A [GitHub personal access token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/creating-a-personal-access-token)
   for the changelog script. It only needs read access to public repositories.
+
+### Add your GPG key to the KEYS files
+
+See https://infra.apache.org/release-signing.html#generate for generating a key. Committers can add
+their key to the dev `KEYS` file with their ASF account. Only PMC members can commit to the release
+`KEYS` file, so ask one if you cannot.
+
+Follow the instructions at the top of each `KEYS` file. For example, for the dev file:
+
+```shell
+svn co --depth files https://dist.apache.org/repos/dist/dev/datafusion dev-datafusion
+cd dev-datafusion
+(echo; gpg --list-sigs "John Doe" && gpg --armor --export "John Doe") >> KEYS
+svn diff KEYS
+svn commit KEYS -m "Add key for John Doe"
+```
+
+Repeat with `https://dist.apache.org/repos/dist/release/datafusion` for the release file.
 
 ## Prepare the Release PR
 

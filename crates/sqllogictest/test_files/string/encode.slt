@@ -39,10 +39,12 @@ SELECT encode(CAST('Spark SQL' AS string), CAST('utf-16' AS string));
 feff0053007000610072006b002000530051004c
 
 # UTF-32BE encoding (alias rejected in Spark 4 strict mode)
+# xfail spark<4.0: intended: Spark 3.5 accepts any Java charset name, which Spark 4 allows only with spark.sql.legacy.javaCharsets
 statement error INVALID_PARAMETER_VALUE\.CHARSET
 SELECT encode(CAST('A' AS string), CAST('utf-32be' AS string));
 
 # UTF-32LE encoding (alias rejected in Spark 4 strict mode)
+# xfail spark<4.0: intended: Spark 3.5 accepts any Java charset name, which Spark 4 allows only with spark.sql.legacy.javaCharsets
 statement error INVALID_PARAMETER_VALUE\.CHARSET
 SELECT encode(CAST('AB' AS string), CAST('utf-32le' AS string));
 
@@ -59,10 +61,12 @@ SELECT encode(CAST('hello' AS string), CAST('Utf-8' AS string));
 68656c6c6f
 
 # US-ASCII: unmappable characters fail in Spark 4 strict mode
+# xfail spark<4.0: intended: Spark 3.5 replaces unmappable characters with `?`, which Spark 4 does only with spark.sql.legacy.codingErrorAction
 statement error MALFORMED_CHARACTER_CODING
 SELECT encode(CAST('é' AS string), CAST('us-ascii' AS string));
 
 # ISO-8859-1: code points above U+00FF fail in Spark 4 strict mode (Ā is U+0100)
+# xfail spark<4.0: intended: Spark 3.5 replaces unmappable characters with `?`, which Spark 4 does only with spark.sql.legacy.codingErrorAction
 statement error MALFORMED_CHARACTER_CODING
 SELECT encode(CAST('Ā' AS string), CAST('iso-8859-1' AS string));
 
@@ -104,9 +108,11 @@ SELECT encode(CAST('a' AS string), CAST('utf-16' AS string));
 ----
 feff0061
 
+# xfail spark<4.0: intended: Spark 3.5 accepts any Java charset name, which Spark 4 allows only with spark.sql.legacy.javaCharsets
 statement error INVALID_PARAMETER_VALUE\.CHARSET
 SELECT encode(CAST('😀' AS string), CAST('utf-32be' AS string));
 
+# xfail spark<4.0: intended: Spark 3.5 accepts any Java charset name, which Spark 4 allows only with spark.sql.legacy.javaCharsets
 statement error INVALID_PARAMETER_VALUE\.CHARSET
 SELECT encode(CAST('😀' AS string), CAST('utf-32le' AS string));
 
@@ -146,6 +152,7 @@ SELECT encode(X'FEFF00610073', CAST('utf-8' AS string));
 efbfbdefbfbd00610073
 
 # Strict mode: binary input with invalid UTF-8 byte 0xFF becomes U+FFFD, which cannot be encoded in US-ASCII
+# xfail spark<4.0: intended: Spark 3.5 replaces unmappable characters with `?`, which Spark 4 does only with spark.sql.legacy.codingErrorAction
 query error \[MALFORMED_CHARACTER_CODING\] Invalid value found when performing `encode` with us-ascii SQLSTATE: 22000
 SELECT encode(X'ff', CAST('us-ascii' AS string));
 
