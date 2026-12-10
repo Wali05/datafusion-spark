@@ -7,13 +7,16 @@ use arrow::datatypes::{
     DECIMAL128_MAX_PRECISION, DataType, Decimal128Type, Field, FieldRef, Float64Type,
     Int64Type,
 };
-use datafusion_common::{Result, ScalarValue, downcast_value, exec_err, not_impl_err};
+use datafusion_common::{
+    Result, ScalarValue, downcast_value, exec_err, internal_err, not_impl_err,
+};
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::format_state_name;
 use datafusion_expr::{
     Accumulator, AggregateUDFImpl, Documentation, Signature, Volatility,
 };
 use datafusion_macros::user_doc;
+use std::collections::VecDeque;
 use std::fmt::{Debug, Formatter};
 use std::mem::size_of_val;
 
@@ -128,6 +131,77 @@ impl<T: ArrowNumericType> Accumulator for TrySumAccumulator<T> {
 
     fn size(&self) -> usize {
         size_of_val(self)
+    }
+}
+
+/// Keeps the non-NULL values in a sliding window frame and sums them on demand.
+///
+/// Spark sums each frame on its own, so an overflow only makes the frames that hold the overflowing
+/// values NULL. A running sum cannot forget an overflow, or the order of the values that led to it,
+/// once those values leave the frame, so the sum is recomputed from the frame in order, which is
+/// also how Spark evaluates a sliding frame.
+struct SlidingTrySumAccumulator<T: ArrowNumericType> {
+    values: VecDeque<T::Native>,
+    data_type: DataType,
+}
+
+impl<T: ArrowNumericType> Debug for SlidingTrySumAccumulator<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SlidingTrySumAccumulator({})", self.data_type)
+    }
+}
+
+impl<T: ArrowNumericType> SlidingTrySumAccumulator<T> {
+    fn new(data_type: DataType) -> Self {
+        Self {
+            values: VecDeque::new(),
+            data_type,
+        }
+    }
+
+    /// A non-sliding accumulator over the values in the frame, in order.
+    fn frame(&self) -> Result<TrySumAccumulator<T>> {
+        let mut acc = TrySumAccumulator::<T>::new(self.data_type.clone());
+        let values = PrimitiveArray::<T>::from_iter_values(self.values.iter().copied())
+            .with_data_type(self.data_type.clone());
+        update_batch_internal(&mut acc, &[std::sync::Arc::new(values)])?;
+        Ok(acc)
+    }
+}
+
+impl<T: ArrowNumericType> Accumulator for SlidingTrySumAccumulator<T> {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        self.values
+            .extend(values[0].as_primitive::<T>().iter().flatten());
+        Ok(())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for _ in values[0].as_primitive::<T>().iter().flatten() {
+            self.values.pop_front();
+        }
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
+    fn merge_batch(&mut self, _states: &[ArrayRef]) -> Result<()> {
+        // DataFusion only creates a sliding accumulator for a window frame, which is never merged.
+        internal_err!("try_sum: a sliding accumulator cannot merge partial states")
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        self.frame()?.state()
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        self.frame()?.evaluate()
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self) + self.values.capacity() * size_of::<T::Native>()
     }
 }
 
@@ -305,6 +379,27 @@ impl AggregateUDFImpl for SparkTrySum {
             _ => not_impl_err!(
                 "try_sum: unsupported type for accumulator: {}",
                 acc_args.return_field.data_type()
+            ),
+        }
+    }
+
+    fn create_sliding_accumulator(
+        &self,
+        acc_args: AccumulatorArgs,
+    ) -> Result<Box<dyn Accumulator>> {
+        let data_type = acc_args.return_field.data_type().clone();
+        match data_type {
+            DataType::Int64 => Ok(Box::new(SlidingTrySumAccumulator::<Int64Type>::new(
+                data_type,
+            ))),
+            DataType::Float64 => Ok(Box::new(
+                SlidingTrySumAccumulator::<Float64Type>::new(data_type),
+            )),
+            DataType::Decimal128(_, _) => Ok(Box::new(SlidingTrySumAccumulator::<
+                Decimal128Type,
+            >::new(data_type))),
+            _ => not_impl_err!(
+                "try_sum: unsupported type for sliding accumulator: {data_type}"
             ),
         }
     }
@@ -665,6 +760,61 @@ mod tests {
 
         assert!(acc.failed, "need fail in overflow p=38");
         assert_eq!(acc.evaluate()?, ScalarValue::Decimal128(None, 38, 0));
+        Ok(())
+    }
+
+    // -------- sliding window frames --------
+
+    #[test]
+    fn sliding_forgets_an_overflow_once_it_leaves_the_frame() -> Result<()> {
+        let mut acc = SlidingTrySumAccumulator::<Int64Type>::new(DataType::Int64);
+        acc.update_batch(&[int64(vec![Some(i64::MAX), None, Some(1)])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(None));
+        acc.retract_batch(&[int64(vec![Some(i64::MAX), None])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(1)));
+        assert_eq!(
+            acc.state()?,
+            vec![
+                ScalarValue::Int64(Some(1)),
+                ScalarValue::Boolean(Some(false))
+            ]
+        );
+        acc.retract_batch(&[int64(vec![Some(1)])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(None));
+        Ok(())
+    }
+
+    #[test]
+    fn sliding_keeps_an_overflow_on_the_way_to_a_sum_that_fits() -> Result<()> {
+        // As in Spark, MAX + 1 overflows before -1 is added, so the frame is NULL.
+        let mut acc = SlidingTrySumAccumulator::<Int64Type>::new(DataType::Int64);
+        acc.update_batch(&[int64(vec![Some(0), Some(i64::MAX), Some(1), Some(-1)])])?;
+        acc.retract_batch(&[int64(vec![Some(0)])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(None));
+        acc.retract_batch(&[int64(vec![Some(i64::MAX)])])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(0)));
+        Ok(())
+    }
+
+    #[test]
+    fn sliding_recomputes_floats_and_decimals() -> Result<()> {
+        let mut floats = SlidingTrySumAccumulator::<Float64Type>::new(DataType::Float64);
+        floats.update_batch(&[f64(vec![Some(f64::INFINITY), Some(1.0), Some(2.0)])])?;
+        floats.retract_batch(&[f64(vec![Some(f64::INFINITY)])])?;
+        assert_eq!(floats.evaluate()?, ScalarValue::Float64(Some(3.0)));
+
+        let mut decimals =
+            SlidingTrySumAccumulator::<Decimal128Type>::new(DataType::Decimal128(11, 2));
+        decimals.update_batch(&[dec128(1, 0, vec![Some(9), Some(1)])?])?;
+        assert_eq!(
+            decimals.evaluate()?,
+            ScalarValue::Decimal128(Some(10), 11, 2)
+        );
+        decimals.retract_batch(&[dec128(1, 0, vec![Some(9)])?])?;
+        assert_eq!(
+            decimals.evaluate()?,
+            ScalarValue::Decimal128(Some(1), 11, 2)
+        );
         Ok(())
     }
 }

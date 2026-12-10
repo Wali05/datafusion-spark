@@ -12,7 +12,7 @@ use arrow::array::{
 use arrow::compute::sum;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::types::{NativeType, logical_float64};
-use datafusion_common::{Result, ScalarValue, not_impl_err};
+use datafusion_common::{Result, ScalarValue, internal_err, not_impl_err};
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{AggregateOrderSensitivity, format_state_name};
 use datafusion_expr::{
@@ -23,6 +23,7 @@ use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls:
     filtered_null_mask, set_nulls,
 };
 use datafusion_macros::user_doc;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 // TODO: see if can deduplicate with DF version
@@ -94,6 +95,15 @@ impl AggregateUDFImpl for SparkAvg {
                 not_impl_err!("AvgAccumulator for ({dt} --> {return_type})")
             }
         }
+    }
+
+    fn create_sliding_accumulator(
+        &self,
+        args: AccumulatorArgs,
+    ) -> Result<Box<dyn Accumulator>> {
+        // The same checks as a non-sliding accumulator.
+        self.accumulator(args)?;
+        Ok(Box::<SlidingAvgAccumulator>::default())
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -211,6 +221,66 @@ impl Accumulator for AvgAccumulator {
 
     fn size(&self) -> usize {
         size_of_val(self)
+    }
+}
+
+/// Keeps the non-NULL values in a sliding window frame and averages them on demand.
+///
+/// Subtracting a removed value from a running sum cannot undo an overflow to infinity or a NaN, and
+/// leaves rounding error behind, so the sum is recomputed from the frame in order, starting from
+/// 0.0. That is also how Spark evaluates a sliding frame.
+#[derive(Debug, Default)]
+struct SlidingAvgAccumulator {
+    values: VecDeque<f64>,
+}
+
+impl SlidingAvgAccumulator {
+    fn sum(&self) -> f64 {
+        self.values.iter().fold(0.0, |sum, value| sum + value)
+    }
+}
+
+impl Accumulator for SlidingAvgAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        self.values
+            .extend(values[0].as_primitive::<Float64Type>().iter().flatten());
+        Ok(())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for _ in values[0].as_primitive::<Float64Type>().iter().flatten() {
+            self.values.pop_front();
+        }
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
+    fn merge_batch(&mut self, _states: &[ArrayRef]) -> Result<()> {
+        // DataFusion only creates a sliding accumulator for a window frame, which is never merged.
+        internal_err!("avg: a sliding accumulator cannot merge partial states")
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![
+            ScalarValue::Float64(Some(self.sum())),
+            ScalarValue::from(self.values.len() as i64),
+        ])
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        if self.values.is_empty() {
+            return Ok(ScalarValue::Float64(None));
+        }
+        Ok(ScalarValue::Float64(Some(
+            self.sum() / self.values.len() as f64,
+        )))
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self) + self.values.capacity() * size_of::<f64>()
     }
 }
 
@@ -392,6 +462,44 @@ mod tests {
             Ok(sum / count as f64)
         })
     }
+    fn f64s(values: Vec<Option<f64>>) -> ArrayRef {
+        Arc::new(Float64Array::from(values))
+    }
+
+    #[test]
+    fn sliding_recomputes_the_frame_after_retracting() {
+        let mut acc = SlidingAvgAccumulator::default();
+        acc.update_batch(&[f64s(vec![Some(f64::INFINITY), None, Some(1.0)])])
+            .unwrap();
+        assert_eq!(
+            acc.evaluate().unwrap(),
+            ScalarValue::Float64(Some(f64::INFINITY))
+        );
+        // Subtracting the infinity back out would leave NaN.
+        acc.retract_batch(&[f64s(vec![Some(f64::INFINITY), None])])
+            .unwrap();
+        assert_eq!(acc.evaluate().unwrap(), ScalarValue::Float64(Some(1.0)));
+        acc.update_batch(&[f64s(vec![Some(2.0), None])]).unwrap();
+        assert_eq!(acc.evaluate().unwrap(), ScalarValue::Float64(Some(1.5)));
+        acc.retract_batch(&[f64s(vec![Some(1.0), Some(2.0), None])])
+            .unwrap();
+        assert_eq!(acc.evaluate().unwrap(), ScalarValue::Float64(None));
+    }
+
+    #[test]
+    fn sliding_sums_the_frame_in_order() {
+        // Removing 1e20 from a running sum of 1e20 + 1.0 would leave 0.0, not 1.0.
+        let mut acc = SlidingAvgAccumulator::default();
+        acc.update_batch(&[f64s(vec![Some(1e20), Some(1.0)])])
+            .unwrap();
+        acc.retract_batch(&[f64s(vec![Some(1e20)])]).unwrap();
+        assert_eq!(acc.evaluate().unwrap(), ScalarValue::Float64(Some(1.0)));
+        assert_eq!(
+            acc.state().unwrap(),
+            vec![ScalarValue::Float64(Some(1.0)), ScalarValue::Int64(Some(1))]
+        );
+    }
+
     #[test]
     fn convert_to_state_basic() {
         let acc = make_acc();
