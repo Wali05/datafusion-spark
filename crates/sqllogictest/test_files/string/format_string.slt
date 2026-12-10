@@ -2346,6 +2346,23 @@ SELECT format_string('Alt sci: %#.2e', 5.0);
 ----
 Alt sci: 5.00e+00
 
+## Java's Formatter rejects the # flag with %g and %G while it parses the pattern,
+## so the error comes for every argument, including NULL
+query error Alternate form '#' flag is not compatible with general scientific conversion 'g'
+SELECT format_string('%#g', CAST(1e10 AS DOUBLE));
+
+query error Alternate form '#' flag is not compatible with general scientific conversion 'g'
+SELECT format_string('%#.3g', CAST(1.5 AS DOUBLE));
+
+query error Alternate form '#' flag is not compatible with general scientific conversion 'G'
+SELECT format_string('%#G', CAST(1.5 AS FLOAT));
+
+query error Alternate form '#' flag is not compatible with general scientific conversion 'g'
+SELECT format_string('%#g', CAST(NULL AS DOUBLE));
+
+query error Alternate form '#' flag is not compatible with general scientific conversion 'g'
+SELECT format_string('%.1f %<#g', CAST(1.5 AS DOUBLE));
+
 ## Combine multiple flags with hex
 query T
 SELECT format_string('Hex: %#08x', 255);

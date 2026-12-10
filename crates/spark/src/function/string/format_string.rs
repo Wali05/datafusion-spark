@@ -863,6 +863,23 @@ fn take_conversion_specifier<'a>(
         }
     };
 
+    // Java's `Formatter` checks the flags against the conversion while it parses the
+    // pattern, before it looks at the argument, so `%#g` fails even for a NULL argument.
+    if spec.alt_form
+        && matches!(
+            spec.conversion_type,
+            ConversionType::CompactFloatLower | ConversionType::CompactFloatUpper
+        )
+    {
+        return exec_err!(
+            "Alternate form '#' flag is not compatible with general scientific conversion '{}'",
+            if spec.conversion_type == ConversionType::CompactFloatUpper {
+                'G'
+            } else {
+                'g'
+            }
+        );
+    }
     spec.conversion_type.validate(arg_type)?;
     Ok((spec, &s[offset..]))
 }
@@ -2748,6 +2765,40 @@ mod tests {
             StringArray
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_alt_form_rejected_for_general_conversion() {
+        // Java's Formatter throws FormatFlagsConversionMismatchException for `#` with
+        // `%g` / `%G`, whatever the argument, including NULL.
+        for (fmt, arg_type, conversion) in [
+            ("%#g", DataType::Float64, 'g'),
+            ("%#.3g", DataType::Float64, 'g'),
+            ("%#G", DataType::Float32, 'G'),
+            ("%#10.2G", DataType::Decimal128(10, 2), 'G'),
+            ("%#g", DataType::Null, 'g'),
+            ("%.1f %<#g", DataType::Float64, 'g'),
+        ] {
+            let err = Formatter::parse(fmt, std::slice::from_ref(&arg_type))
+                .err()
+                .unwrap_or_else(|| panic!("{fmt} should be rejected"))
+                .to_string();
+            assert!(
+                err.contains(&format!(
+                    "Alternate form '#' flag is not compatible with general scientific conversion '{conversion}'"
+                )),
+                "{fmt}: {err}"
+            );
+        }
+        // `#` stays valid for the conversions Java accepts it with.
+        for fmt in ["%#.0f", "%#.0e", "%#.0E", "%#a", "%#x", "%#o"] {
+            let arg_type = if fmt.ends_with(['x', 'o']) {
+                DataType::Int64
+            } else {
+                DataType::Float64
+            };
+            assert!(Formatter::parse(fmt, &[arg_type]).is_ok(), "{fmt}");
+        }
     }
 
     #[test]
