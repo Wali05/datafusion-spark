@@ -94,20 +94,44 @@ FROM VALUES (11), (NULL);
 NULL
 NULL
 
-# UInt64 values above i64::MAX return the bit instead of panicking
-query I
-SELECT bit_get(arrow_cast('18446744073709551615', 'UInt64'), 0);
+# Spark has no unsigned types. Its Parquet reader gives UINT_8, UINT_16 and UINT_32
+# columns the types SMALLINT, INT and BIGINT, so the bit width is 16, 32 and 64.
+query III
+SELECT bit_get(arrow_cast(1, 'UInt8'), 8),
+  bit_get(arrow_cast(1, 'UInt16'), 16),
+  bit_get(arrow_cast(1, 'UInt32'), 32);
 ----
-1
+0 0 0
 
-# High bits on the array path, plus the bounds check on the new kernel
-query II
-SELECT v, bit_get(v, p) FROM (VALUES (arrow_cast('18446744073709551615', 'UInt64'), 63), (arrow_cast('9223372036854775808', 'UInt64'), 63), (arrow_cast('9223372036854775808', 'UInt64'), 62), (NULL, 1)) t(v, p);
+query III
+SELECT bit_get(arrow_cast(255, 'UInt8'), 7),
+  bit_get(arrow_cast(65535, 'UInt16'), 15),
+  bit_get(arrow_cast(4294967295, 'UInt32'), 31);
 ----
-18446744073709551615 1
-9223372036854775808 1
-9223372036854775808 0
+1 1 1
+
+query II
+SELECT v, bit_get(v, p)
+FROM (VALUES (arrow_cast(128, 'UInt8'), 7), (arrow_cast(128, 'UInt8'), 15), (NULL, 1)) t(v, p);
+----
+128 1
+128 0
 NULL NULL
 
-query error bit_get: position 64 is out of bounds
-SELECT bit_get(arrow_cast('18446744073709551615', 'UInt64'), 64);
+query I
+SELECT bit_get(arrow_cast(arrow_cast(4294967295, 'UInt32'), 'Dictionary(Int32, UInt32)'), 63);
+----
+0
+
+query error bit_get: position 16 is out of bounds. Expected pos < 16 and pos >= 0
+SELECT bit_get(arrow_cast(1, 'UInt8'), 16);
+
+query error bit_get: position 64 is out of bounds. Expected pos < 64 and pos >= 0
+SELECT bit_get(arrow_cast(1, 'UInt32'), 64);
+
+# Spark reads UINT_64 as DECIMAL(20,0), which bit_get rejects.
+query error DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE
+SELECT bit_get(arrow_cast(1, 'UInt64'), 0);
+
+query error DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE
+SELECT bit_get(1.5, 0);

@@ -149,7 +149,7 @@ bit_get(expr, pos)
 
 ### Arguments
 
-- **expr**: Integer expression. NULL returns NULL.
+- **expr**: Integer expression. Arrow UInt8, UInt16 and UInt32 inputs are read as SMALLINT, INT and BIGINT, the types Spark gives those Parquet columns, so the bit width is 16, 32 and 64. UInt64 is rejected, because Spark reads it as DECIMAL(20,0). NULL returns NULL.
 - **pos**: Integer bit position, from 0 to the bit width of `expr` minus 1. Any other value is an error. NULL returns NULL.
 
 ### Example
