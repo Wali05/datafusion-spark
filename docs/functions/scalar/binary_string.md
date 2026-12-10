@@ -22,7 +22,7 @@ Part of the [datafusion-spark function reference](../README.md).
 
 ## `base64`
 
-Encodes binary as a padded base64 string, using the standard alphabet. It is the same as DataFusion's `encode(expr, 'base64pad')`; DataFusion's `encode(expr, 'base64')` leaves out the padding. String input is encoded as its UTF-8 bytes. Returns NULL if the input is NULL.
+Encodes binary as a padded base64 string, using the standard alphabet. Like Spark, the output is split into lines of 76 characters joined by `\r\n`, so an input of more than 57 bytes gives more than one line. Set `spark.chunk_base64_string` to `false` for one line, like Spark's `spark.sql.chunkBase64String.enabled`; the result is then the same as DataFusion's `encode(expr, 'base64pad')`. DataFusion's `encode(expr, 'base64')` leaves out the padding. String input is encoded as its UTF-8 bytes. Returns NULL if the input is NULL.
 
 ```sql
 base64(bin)

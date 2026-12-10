@@ -65,13 +65,59 @@ SELECT base64(CAST('' AS string));
 ----
 (empty)
 
-# Spark 4.2.0 and 3.5.9 split the output into 76-character lines joined by \r\n
-# (spark.sql.chunkBase64String.enabled is true by default); DataFusion does not
+# Spark splits the output into 76-character lines joined by \r\n
+# (spark.sql.chunkBase64String.enabled is true by default, since Spark 3.5.2)
 # https://github.com/apache/datafusion-spark/issues/411
-# query T
-# SELECT base64(repeat('a', 60));
-# ----
-# YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh\r\nYWFh
+query TI
+SELECT replace(base64(repeat('a', 60)), chr(13) || chr(10), '|'), length(base64(repeat('a', 60)));
+----
+YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh|YWFh 82
+
+# 57 bytes encode to exactly one full line, with no separator after it
+query I
+SELECT length(base64(repeat('a', 57)));
+----
+76
+
+query T
+SELECT replace(base64(repeat('a', 114)), chr(13) || chr(10), '|');
+----
+YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh|YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh
+
+query TT
+SELECT replace(base64(column1), chr(13) || chr(10), '|'), arrow_typeof(base64(column1))
+FROM VALUES
+(arrow_cast(repeat('a', 58), 'LargeUtf8')),
+(arrow_cast('Spark SQL', 'LargeUtf8')),
+(arrow_cast(NULL, 'LargeUtf8'));
+----
+YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh|YQ== LargeUtf8
+U3BhcmsgU1FM LargeUtf8
+NULL LargeUtf8
+
+query I
+SELECT length(base64(arrow_cast(repeat('a', 60), 'Utf8View')));
+----
+82
+
+# spark.chunk_base64_string = false keeps one line, like
+# spark.sql.chunkBase64String.enabled = false
+statement ok
+set spark.chunk_base64_string = false;
+
+query TI
+SELECT base64(repeat('a', 60)), length(base64(repeat('a', 60)));
+----
+YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh 80
+
+statement ok
+set spark.chunk_base64_string = true;
+
+# unbase64 skips the line breaks, so the round trip gives the input back
+query B
+SELECT arrow_cast(unbase64(base64(repeat('ab', 100))), 'Utf8') = repeat('ab', 100);
+----
+true
 
 query error Error during planning: Function 'base64' requires Binary, but received Int32 \(DataType: Int32\)
 SELECT base64(CAST(12 AS integer));

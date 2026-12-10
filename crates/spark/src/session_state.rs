@@ -158,6 +158,7 @@ mod tests {
         let state = SessionStateBuilder::new()
             .with_config(SessionConfig::new().with_option_extension(SparkOptions {
                 map_key_dedup_policy: crate::MapKeyDedupPolicy::LastWin,
+                ..SparkOptions::default()
             }))
             .with_spark_features()
             .build();

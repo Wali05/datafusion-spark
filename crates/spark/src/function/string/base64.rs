@@ -4,8 +4,12 @@
 
 use std::sync::Arc;
 
+use crate::config::chunk_base64_string;
 use crate::function::nullability::{SparkNullability, spark_nullability};
-use arrow::array::{Array, ArrayRef, GenericBinaryBuilder, OffsetSizeTrait};
+use arrow::array::{
+    Array, ArrayRef, AsArray, GenericBinaryBuilder, GenericStringArray, OffsetSizeTrait,
+    StringViewArray,
+};
 use arrow::datatypes::DataType;
 use datafusion_common::arrow::datatypes::{Field, FieldRef};
 use datafusion_common::cast::{
@@ -27,14 +31,24 @@ use datafusion_macros::user_doc;
 /// The `encode` format that matches Spark's `base64`: standard alphabet, padded.
 const BASE64_ENCODING: &str = "base64pad";
 
+/// The line length of Java's MIME encoder, which Spark's `base64` uses when
+/// `spark.sql.chunkBase64String.enabled` is on.
+const MIME_LINE_LENGTH: usize = 76;
+
+/// The separator Java's MIME encoder puts between lines.
+const MIME_LINE_SEPARATOR: &str = "\r\n";
+
 /// Spark-compatible `base64` expression.
 ///
 /// <https://spark.apache.org/docs/latest/api/sql/index.html#base64>
 #[user_doc(
     doc_section(label = "Binary String Functions"),
     description = "Encodes binary as a padded base64 string, using the standard alphabet. \
-        It is the same as DataFusion's `encode(expr, 'base64pad')`; DataFusion's `encode(expr, 'base64')` \
-        leaves out the padding. String input is encoded as its UTF-8 bytes. Returns NULL if the input is NULL.",
+        Like Spark, the output is split into lines of 76 characters joined by `\\r\\n`, so an input of more \
+        than 57 bytes gives more than one line. Set `spark.chunk_base64_string` to `false` for one line, \
+        like Spark's `spark.sql.chunkBase64String.enabled`; the result is then the same as DataFusion's \
+        `encode(expr, 'base64pad')`. DataFusion's `encode(expr, 'base64')` leaves out the padding. \
+        String input is encoded as its UTF-8 bytes. Returns NULL if the input is NULL.",
     syntax_example = "base64(bin)",
     sql_example = r#"```sql
 > SELECT base64('Spark SQL');
@@ -104,25 +118,106 @@ impl ScalarUDFImpl for SparkBase64 {
     }
 
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        // Same as the simplified form: encode(bin, 'base64pad')
+        let chunk = chunk_base64_string(&args.config_options);
+        // Without chunking, the same as the simplified form: encode(bin, 'base64pad')
         args.args
             .push(ColumnarValue::Scalar(ScalarValue::from(BASE64_ENCODING)));
         args.arg_fields
             .push(Arc::new(Field::new("encoding", DataType::Utf8, false)));
-        datafusion_functions::encoding::encode().invoke_with_args(args)
+        let encoded = datafusion_functions::encoding::encode().invoke_with_args(args)?;
+        if chunk {
+            chunk_encoded(encoded)
+        } else {
+            Ok(encoded)
+        }
     }
 
     fn simplify(
         &self,
         args: Vec<Expr>,
-        _info: &SimplifyContext,
+        info: &SimplifyContext,
     ) -> Result<ExprSimplifyResult> {
+        // DataFusion's `encode` has no line splitting, so the rewrite only applies when
+        // chunking is off.
+        if chunk_base64_string(info.config_options()) {
+            return Ok(ExprSimplifyResult::Original(args));
+        }
         let [bin] = take_function_args(self.name(), args)?;
         Ok(ExprSimplifyResult::Simplified(encode(
             bin,
             lit(BASE64_ENCODING),
         )))
     }
+}
+
+/// Splits each base64 string into lines of [`MIME_LINE_LENGTH`] characters joined by
+/// [`MIME_LINE_SEPARATOR`], as `java.util.Base64.getMimeEncoder()` does. There is no
+/// separator after the last line.
+fn chunk_encoded(encoded: ColumnarValue) -> Result<ColumnarValue> {
+    match encoded {
+        ColumnarValue::Scalar(scalar) => {
+            let chunked = match scalar {
+                ScalarValue::Utf8(value) => ScalarValue::Utf8(value.map(chunk_lines)),
+                ScalarValue::LargeUtf8(value) => {
+                    ScalarValue::LargeUtf8(value.map(chunk_lines))
+                }
+                ScalarValue::Utf8View(value) => {
+                    ScalarValue::Utf8View(value.map(chunk_lines))
+                }
+                other => {
+                    return internal_err!("base64 encoded to an unexpected {other:?}");
+                }
+            };
+            Ok(ColumnarValue::Scalar(chunked))
+        }
+        ColumnarValue::Array(array) => {
+            let chunked: ArrayRef = match array.data_type() {
+                DataType::Utf8 => Arc::new(
+                    array
+                        .as_string::<i32>()
+                        .iter()
+                        .map(|value| value.map(chunk_lines))
+                        .collect::<GenericStringArray<i32>>(),
+                ),
+                DataType::LargeUtf8 => Arc::new(
+                    array
+                        .as_string::<i64>()
+                        .iter()
+                        .map(|value| value.map(chunk_lines))
+                        .collect::<GenericStringArray<i64>>(),
+                ),
+                DataType::Utf8View => Arc::new(
+                    array
+                        .as_string_view()
+                        .iter()
+                        .map(|value| value.map(chunk_lines))
+                        .collect::<StringViewArray>(),
+                ),
+                other => return internal_err!("base64 encoded to an unexpected {other}"),
+            };
+            Ok(ColumnarValue::Array(chunked))
+        }
+    }
+}
+
+/// Splits one base64 string into lines. Base64 is ASCII, so every byte offset is a
+/// character boundary.
+fn chunk_lines(encoded: impl AsRef<str>) -> String {
+    let encoded = encoded.as_ref();
+    let lines = encoded.len().div_ceil(MIME_LINE_LENGTH);
+    let mut out = String::with_capacity(
+        encoded.len() + lines.saturating_sub(1) * MIME_LINE_SEPARATOR.len(),
+    );
+    let mut start = 0;
+    while start < encoded.len() {
+        if start > 0 {
+            out.push_str(MIME_LINE_SEPARATOR);
+        }
+        let end = (start + MIME_LINE_LENGTH).min(encoded.len());
+        out.push_str(&encoded[start..end]);
+        start = end;
+    }
+    out
 }
 
 /// Spark's `UnBase64` is a null-intolerant `UnaryExpression`.
@@ -332,6 +427,49 @@ fn decode_mime(input: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_chunk_lines_matches_java_mime_encoder() {
+        assert_eq!(chunk_lines(""), "");
+        let line = "A".repeat(MIME_LINE_LENGTH);
+        assert_eq!(chunk_lines(&line), line);
+        assert_eq!(chunk_lines(format!("{line}B")), format!("{line}\r\nB"));
+        assert_eq!(
+            chunk_lines(format!("{line}{line}")),
+            format!("{line}\r\n{line}")
+        );
+        assert_eq!(
+            chunk_lines(format!("{line}{line}CC")),
+            format!("{line}\r\n{line}\r\nCC")
+        );
+    }
+
+    #[test]
+    fn test_chunk_encoded_keeps_nulls_and_types() -> Result<()> {
+        let long = "A".repeat(MIME_LINE_LENGTH + 4);
+        let chunked = format!("{}\r\nAAAA", "A".repeat(MIME_LINE_LENGTH));
+
+        let array: ArrayRef = Arc::new(GenericStringArray::<i64>::from(vec![
+            Some(long.as_str()),
+            None,
+            Some("YQ=="),
+        ]));
+        let ColumnarValue::Array(out) = chunk_encoded(ColumnarValue::Array(array))?
+        else {
+            panic!("expected an array");
+        };
+        let out = out.as_string::<i64>();
+        assert_eq!(out.value(0), chunked);
+        assert!(out.is_null(1));
+        assert_eq!(out.value(2), "YQ==");
+
+        let out = chunk_encoded(ColumnarValue::Scalar(ScalarValue::Utf8(Some(long))))?;
+        let ColumnarValue::Scalar(ScalarValue::Utf8(Some(out))) = out else {
+            panic!("expected a Utf8 scalar");
+        };
+        assert_eq!(out, chunked);
+        Ok(())
+    }
 
     fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
         let mut out = Vec::new();

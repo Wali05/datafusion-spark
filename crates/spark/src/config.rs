@@ -57,6 +57,9 @@ extensions_options! {
         /// How to handle duplicate map keys: EXCEPTION raises an error (default),
         /// while LAST_WIN keeps the last value for each key.
         pub map_key_dedup_policy: MapKeyDedupPolicy, default = MapKeyDedupPolicy::Exception
+        /// Whether base64 splits its output into lines of 76 characters joined by
+        /// \r\n, like Spark's spark.sql.chunkBase64String.enabled. On by default, as in Spark.
+        pub chunk_base64_string: bool, default = true
     }
 }
 
@@ -77,6 +80,16 @@ pub fn map_last_value_wins(options: &ConfigOptions) -> bool {
         .is_some_and(|options| options.map_key_dedup_policy == MapKeyDedupPolicy::LastWin)
         || options.spark.map_key_dedup_policy
             == datafusion_common::config::MapKeyDedupPolicy::LastWin
+}
+
+/// Returns whether `base64` splits its output into 76-character lines, as Spark's
+/// `spark.sql.chunkBase64String.enabled` does. A session without [`SparkOptions`] gets
+/// Spark's default, which is on.
+pub fn chunk_base64_string(options: &ConfigOptions) -> bool {
+    options
+        .extensions
+        .get::<SparkOptions>()
+        .is_none_or(|options| options.chunk_base64_string)
 }
 
 #[cfg(test)]
@@ -126,6 +139,7 @@ mod tests {
         let mut config = ConfigOptions::default();
         config.extensions.insert(SparkOptions {
             map_key_dedup_policy: MapKeyDedupPolicy::LastWin,
+            ..SparkOptions::default()
         });
 
         assert!(map_last_value_wins(&config));
@@ -164,5 +178,17 @@ mod tests {
             .unwrap();
         assert!(entry.description.contains("EXCEPTION"));
         assert!(entry.description.contains("LAST_WIN"));
+    }
+
+    #[test]
+    fn base64_chunking_defaults_to_on() {
+        assert!(chunk_base64_string(&ConfigOptions::default()));
+
+        let mut config = ConfigOptions::default();
+        config.extensions.insert(SparkOptions::default());
+        assert!(chunk_base64_string(&config));
+
+        config.set("spark.chunk_base64_string", "false").unwrap();
+        assert!(!chunk_base64_string(&config));
     }
 }

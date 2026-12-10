@@ -70,6 +70,7 @@ SPARK_DEFAULTS = {
     "spark.sql.ansi.enabled": "false",
     "spark.sql.session.timeZone": "UTC",
     "spark.sql.mapKeyDedupPolicy": "EXCEPTION",
+    "spark.sql.chunkBase64String.enabled": "true",
     # Spark 4.2 rejects the TIME type unless this internal setting is on.
     "spark.sql.timeType.enabled": "true",
 }
@@ -87,6 +88,7 @@ SETTINGS = {
     "datafusion.execution.enable_ansi_mode": "spark.sql.ansi.enabled",
     "datafusion.execution.time_zone": "spark.sql.session.timeZone",
     "datafusion.spark.map_key_dedup_policy": "spark.sql.mapKeyDedupPolicy",
+    "spark.chunk_base64_string": "spark.sql.chunkBase64String.enabled",
 }
 
 # Type names DataFusion accepts and Spark does not.
