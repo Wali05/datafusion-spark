@@ -2723,3 +2723,18 @@ SELECT format_string('%g', a) FROM (VALUES (CAST(0.0 AS DOUBLE)), (CAST(1.5 AS D
 0.00000
 1.50000
 null
+
+## The # flag with %e of zero: a zero exponent, and the decimal point before it,
+## as java.util.Formatter prints them
+query T
+SELECT format_string('[%#.0e|%#.0e|%#.0E]', CAST(0.0 AS DOUBLE), CAST('-0.0' AS DOUBLE), CAST(0.0 AS DOUBLE));
+----
+[0.e+00|-0.e+00|0.E+00]
+
+## Java cuts the "null" of a NULL argument to the precision, so %#.0e prints nothing
+query T
+SELECT format_string('%#.0e', a) FROM (VALUES (CAST(0.0 AS DOUBLE)), (CAST('-0.0' AS DOUBLE)), (CAST(NULL AS DOUBLE))) t(a);
+----
+0.e+00
+-0.e+00
+(empty)
