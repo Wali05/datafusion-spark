@@ -233,9 +233,16 @@ pub fn spark_pmod(
     let left = &left;
     let right = &right;
     let zero = ScalarValue::new_zero(left.data_type())?.to_array_of_size(left.len())?;
-    let result = try_rem(left, right, enable_ansi_mode)?;
-    let neg = lt(&result, &zero)?;
+    let remainder = try_rem(left, right, enable_ansi_mode)?;
+    // Spark adjusts the remainder only when `remainder < 0`, which is false for
+    // `-0.0`. Arrow's `lt` orders floats totally, where `-0.0 < 0.0`, so compare a
+    // float remainder with `-0.0` to leave `-0.0` alone, as Spark does.
+    let neg = match negative_zero(left.data_type())? {
+        Some(negative_zero) => lt(&remainder, &Scalar::new(negative_zero))?,
+        None => lt(&remainder, &zero)?,
+    };
     let plus = zip(&neg, right, &zero)?;
+    let result = Arc::clone(&remainder);
     // Spark evaluates `(r + n) % n` with Java arithmetic. Java promotes `byte`
     // and `short` operands to `int`, so those widths never overflow, while
     // `int` and `long` wrap around. Widen the narrow integer types to reproduce
@@ -254,6 +261,13 @@ pub fn spark_pmod(
         };
     let result = add_wrapping(&plus, &result)?;
     let result = try_rem(&result, &divisor, enable_ansi_mode)?;
+    // Adding the zero divisor to `-0.0` gives `0.0`, so keep a float remainder
+    // that needed no adjustment as it was, sign included.
+    let result = if remainder.data_type().is_floating() {
+        zip(&neg, &result, &remainder)?
+    } else {
+        result
+    };
 
     // The remainder is bounded by the divisor, but the result type only carries
     // `min(p1 - s1, p2 - s2)` integer digits, so a remainder approaching a
@@ -791,6 +805,52 @@ mod test {
         } else {
             panic!("Expected array result");
         }
+    }
+
+    #[test]
+    fn test_pmod_keeps_negative_zero() {
+        // Spark only adjusts when `remainder < 0`, which is false for -0.0.
+        let left = Float64Array::from(vec![-5.0, -0.0, -0.0, -6.0, 0.0]);
+        let right = Float64Array::from(vec![2.5, 3.0, -3.0, 2.5, 3.0]);
+        let return_type = DataType::Float64;
+        let result = spark_pmod(
+            &[
+                ColumnarValue::Array(Arc::new(left)),
+                ColumnarValue::Array(Arc::new(right)),
+            ],
+            false,
+            &return_type,
+        )
+        .unwrap();
+        let ColumnarValue::Array(result) = result else {
+            panic!("Expected array result");
+        };
+        let result = result.as_any().downcast_ref::<Float64Array>().unwrap();
+        let bits: Vec<u64> = result.values().iter().map(|v| v.to_bits()).collect();
+        assert_eq!(
+            bits,
+            [-0.0f64, -0.0, -0.0, 1.5, 0.0]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+
+        let left = Float32Array::from(vec![-5.0f32]);
+        let right = Float32Array::from(vec![2.5f32]);
+        let result = spark_pmod(
+            &[
+                ColumnarValue::Array(Arc::new(left)),
+                ColumnarValue::Array(Arc::new(right)),
+            ],
+            false,
+            &DataType::Float32,
+        )
+        .unwrap();
+        let ColumnarValue::Array(result) = result else {
+            panic!("Expected array result");
+        };
+        let result = result.as_any().downcast_ref::<Float32Array>().unwrap();
+        assert_eq!(result.value(0).to_bits(), (-0.0f32).to_bits());
     }
 
     #[test]
